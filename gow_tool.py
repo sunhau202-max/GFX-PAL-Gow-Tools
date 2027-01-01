@@ -1,7 +1,9 @@
 """GOW Texture Tool - lihat dan ganti GFX/PAL God of War 1 & 2 (PS2)."""
+import json
 import os
 import queue
 import struct
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, colorchooser
@@ -9,7 +11,27 @@ from tkinter import filedialog, messagebox, ttk, colorchooser
 from PIL import Image, ImageTk
 
 SEC = 2048
-SPLIT = 10_000_000
+
+# Saat jadi exe (--onedir), folder data ada di _internal/data
+DATA_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "data")
+CFG = {
+    "nama_toc_di_iso": "GODOFWAR.TOC",
+    "nama_pak": "PART{n}.PAK",
+    "toc_cadangan": ["gow1.toc", "gow2.toc"],
+    "gow2_batas_pak": 10000000,
+    "gow1_tag_awal_wad": [888, 999],
+    "gow1_tag_jumlah": 24,
+    "gow2_tag_jumlah": 0,
+    "gfx_magic": 12,
+}
+CFG_ERROR = ""
+try:
+    with open(os.path.join(DATA_DIR, "config.json"), encoding="utf-8-sig") as _fh:
+        CFG.update(json.load(_fh))
+except FileNotFoundError:
+    pass
+except (OSError, ValueError) as _exc:
+    CFG_ERROR = f"config.json rusak, dipakai setelan bawaan: {_exc}"
 
 
 def u32(b, o):
@@ -88,9 +110,10 @@ def parse_toc(b):
         name, size, n, start = struct.unpack_from("<24sIII", b, 4 + i * 36)
         values = [u32(b, table + (start + k) * 4) for k in range(n)]
         raw.append((cstr(name), size, values))
-    indexed = any(v >= SPLIT for _, _, vs in raw for v in vs)
+    split = CFG["gow2_batas_pak"]
+    indexed = any(v >= split for _, _, vs in raw for v in vs)
     return 2, [
-        (name, size, [(v // SPLIT, v % SPLIT * SEC) if indexed else (-1, v * SEC) for v in vs])
+        (name, size, [(v // split, v % split * SEC) if indexed else (-1, v * SEC) for v in vs])
         for name, size, vs in raw
     ]
 
@@ -125,7 +148,7 @@ def gfx_info(head, size):
     if size < 24 or len(head) < 24:
         return None
     magic, w, full_h, enc, bpp, n = struct.unpack_from("<6I", head)
-    if magic != 0x0C or not (w and full_h and n) or full_h % n:
+    if magic != CFG["gfx_magic"] or not (w and full_h and n) or full_h % n:
         return None
     h = full_h // n
     if w > 4096 or h > 4096 or bpp not in (4, 8, 16, 24, 32):
@@ -147,7 +170,7 @@ def scan_wad(read, total):
             break
         tag, _, size = struct.unpack_from("<HHI", head)
         if count_tag is None:
-            count_tag = 24 if tag in (888, 999) else 0
+            count_tag = CFG["gow1_tag_jumlah"] if tag in CFG["gow1_tag_awal_wad"] else CFG["gow2_tag_jumlah"]
         if tag == count_tag:  # "size" di sini jumlah entitas, bukan panjang data
             size = 0
         if p + 32 + size > total:
@@ -330,6 +353,38 @@ def encode(img, data, g, frame=0, pal_data=None, pal=None, pal_frame=0, new_pale
     return bytes(out), new_pal
 
 
+def toc_score(toc, paks):
+    """Seberapa cocok TOC dengan PAK: jumlah WAD contoh yang headernya benar."""
+    try:
+        game, entries = parse_toc(toc)
+        tags = CFG["gow1_tag_awal_wad"] if game == 1 else [21]
+        score = 0
+        for name, size, places in [e for e in entries if e[0].upper().endswith(".WAD")]:
+            segs = segments(paks, places[0][0], places[0][1], size)
+            if segs:
+                with open(segs[0][0], "rb") as fh:
+                    head = read_at(fh, segs[0][1], 32)
+                score += len(head) == 32 and struct.unpack_from("<H", head)[0] in tags
+        return score
+    except (ValueError, struct.error, OSError):
+        return 0
+
+
+def data_toc(paks):
+    """Pilih TOC dari folder data yang paling cocok dengan PAK."""
+    best, best_score = None, 0
+    for name in CFG["toc_cadangan"]:
+        try:
+            with open(os.path.join(DATA_DIR, name), "rb") as fh:
+                toc = fh.read()
+        except OSError:
+            continue
+        score = toc_score(toc, paks)
+        if score > best_score:
+            best, best_score = toc, score
+    return best
+
+
 # ---------------------------------------------------------------- Proyek
 class Project:
     def __init__(self):
@@ -345,13 +400,15 @@ class Project:
         if toc_path:
             with open(toc_path, "rb") as fh:
                 toc = fh.read()
-        elif "GODOFWAR.TOC" in directory:
-            path, off, size = directory["GODOFWAR.TOC"]
+        elif CFG["nama_toc_di_iso"].upper() in directory:
+            path, off, size = directory[CFG["nama_toc_di_iso"].upper()]
             with open(path, "rb") as fh:
                 toc = read_at(fh, off, size)
         paks = []
-        while f"PART{len(paks) + 1}.PAK" in directory:
-            paks.append(directory[f"PART{len(paks) + 1}.PAK"])
+        while (name := CFG["nama_pak"].format(n=len(paks) + 1).upper()) in directory:
+            paks.append(directory[name])
+        if not toc and paks:
+            toc = data_toc(paks)
 
         files = []
         info = ""
@@ -439,6 +496,8 @@ class App(tk.Tk):
         self.build()
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(100, self.poll)
+        if CFG_ERROR:
+            self.status.set(CFG_ERROR)
 
     def build(self):
         bar = ttk.Frame(self, padding=6)
