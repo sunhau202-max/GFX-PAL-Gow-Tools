@@ -1,0 +1,10 @@
+{
+  "nama_toc_di_iso": "GODOFWAR.TOC",
+  "nama_pak": "PART{n}.PAK",
+  "toc_cadangan": ["gow1.toc", "gow2.toc"],
+  "gow2_batas_pak": 10000000,
+  "gow1_tag_awal_wad": [888, 999],
+  "gow1_tag_jumlah": 24,
+  "gow2_tag_jumlah": 0,
+  "gfx_magic": 12
+}
