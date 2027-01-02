@@ -1,4 +1,4 @@
-"""GOW Texture Tool - lihat dan ganti GFX/PAL God of War 1 & 2 (PS2)."""
+"""GOW Texture Tool - lihat dan ganti GFX/PAL/warna lampu God of War 1 & 2 (PS2)."""
 import json
 import os
 import queue
@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, colorchooser
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageChops, ImageTk
 
 SEC = 2048
 
@@ -188,6 +188,36 @@ def graphics(entries, read):
             if info:
                 out.append({**e, **info})
     return out
+
+
+LIGHT_COLOR = 0x2C  # 3 float RGB; kekuatan cahaya ada di 0x38 dan tidak diubah
+
+
+def lights(entries, read):
+    return [dict(e) for e in entries
+            if e["size"] in (0x54, 0x58) and u32(read(e["off"], 4), 0) == 6]
+
+
+def light_rgb(data):
+    """Warna lampu sebagai (r, g, b) 0..255."""
+    return tuple(max(0, min(255, round(v * 255))) for v in struct.unpack_from("<3f", data, LIGHT_COLOR))
+
+
+def set_light_rgb(data, rgb):
+    out = bytearray(data)
+    struct.pack_into("<3f", out, LIGHT_COLOR, *(v / 255 for v in rgb))
+    return bytes(out)
+
+
+def menu_preview(rgb):
+    """Gambar menu utama GOW 1 dengan lampu api berwarna rgb. None kalau data tidak ada."""
+    try:
+        base = Image.open(os.path.join(DATA_DIR, "preview_dasar.png")).convert("RGB")
+        k = Image.open(os.path.join(DATA_DIR, "preview_cahaya.png")).convert("L")
+    except OSError:
+        return None
+    light = ImageChops.multiply(Image.merge("RGB", (k, k, k)), Image.new("RGB", base.size, tuple(rgb)))
+    return ImageChops.add(base, light)
 
 
 def find_pairs(entries, items, read):
@@ -390,6 +420,7 @@ class Project:
     def __init__(self):
         self.files = []     # [{"name", "size", "copies": [segments]}]
         self.patches = {}   # path -> {offset: bytes}
+        self.dirty = False
         self.info = ""
 
     def load(self, iso=None, toc_path=None, loose=()):
@@ -463,6 +494,12 @@ class Project:
                 if a < z:
                     self.patches.setdefault(path, {})[base + a - pos] = bytes(data[a - off:z - off])
                 pos += length
+        self.dirty = True
+
+    def original(self, f, off, size):
+        """Isi dari file sumber, tanpa perubahan."""
+        clean = Project()
+        return clean.read(f, off, size)
 
     def save(self, source, target, progress):
         if os.path.exists(target) and os.path.samefile(source, target):
@@ -519,17 +556,17 @@ class App(tk.Tk):
         panes.add(left, weight=1)
         self.query = tk.StringVar()
         self.query.trace_add("write", lambda *_: self.fill_wads())
-        ttk.Label(left, text="Cari WAD / nama GFX:").pack(anchor="w")
+        ttk.Label(left, text="Cari WAD / nama file:").pack(anchor="w")
         ttk.Entry(left, textvariable=self.query).pack(fill="x")
         self.only = tk.BooleanVar(value=True)
-        ttk.Checkbutton(left, text="Hanya WAD yang punya GFX/PAL", variable=self.only,
+        ttk.Checkbutton(left, text="Hanya WAD yang punya GFX/PAL/lampu", variable=self.only,
                         command=self.fill_wads).pack(anchor="w")
         box = ttk.Frame(left)
         box.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(box, columns=("gfx", "pal"), selectmode="browse")
+        self.tree = ttk.Treeview(box, columns=("gfx", "pal", "lampu"), selectmode="browse")
         self.tree.heading("#0", text="WAD")
         self.tree.column("#0", width=190)
-        for col, text in (("gfx", "GFX"), ("pal", "PAL")):
+        for col, text in (("gfx", "GFX"), ("pal", "PAL"), ("lampu", "Lampu")):
             self.tree.heading(col, text=text)
             self.tree.column(col, width=45, anchor="e", stretch=False)
         scroll = ttk.Scrollbar(box, command=self.tree.yview)
@@ -560,7 +597,7 @@ class App(tk.Tk):
         if self.busy:
             messagebox.showinfo("Tunggu", "Masih menyimpan file.")
             return False
-        return not self.project.patches or messagebox.askyesno("Perubahan belum disimpan", "Buang perubahan?")
+        return not self.project.dirty or messagebox.askyesno("Perubahan belum disimpan", "Buang perubahan?")
 
     def open_iso(self):
         if self.discard_ok():
@@ -622,7 +659,9 @@ class App(tk.Tk):
                     return
                 try:
                     read = reader(f)
-                    names = [i["name"] for i in graphics(scan_wad(read, f["size"]), read)]
+                    entries = scan_wad(read, f["size"])
+                    names = [i["name"] for i in graphics(entries, read)]
+                    names += ["LAMPU:" + i["name"] for i in lights(entries, read)]
                 except Exception:
                     names = []
                 self.events.put(("scan", job, f["name"], names, n, len(wads)))
@@ -640,8 +679,8 @@ class App(tk.Tk):
                 self.progress["value"] = n * 100 / total
                 changed = changed or n % 10 == 0 or n == total
                 have = sum(1 for v in self.found.values() if v)
-                self.status.set(f"{self.project.info} · memindai {n}/{total} WAD · {have} punya GFX/PAL"
-                                if n < total else f"{self.project.info} · {have} dari {total} WAD punya GFX/PAL")
+                self.status.set(f"{self.project.info} · memindai {n}/{total} WAD · {have} punya isi"
+                                if n < total else f"{self.project.info} · {have} dari {total} WAD punya GFX/PAL/lampu")
             elif ev[0] == "save":
                 self.progress["value"] = ev[1]
             elif ev[0] == "saved":
@@ -649,7 +688,7 @@ class App(tk.Tk):
                 if ev[1]:
                     messagebox.showerror("Gagal menyimpan", ev[1])
                 else:
-                    self.project.patches = {}
+                    self.project.dirty = False
                     messagebox.showinfo("Selesai", "File tersimpan. File asli tidak diubah.")
         if changed:
             self.fill_wads()
@@ -665,8 +704,8 @@ class App(tk.Tk):
                 continue
             if q and q not in name.upper() and not any(q in n.upper() for n in names or ()):
                 continue
-            counts = ("…", "…") if names is None else tuple(
-                sum(n.startswith(p) for n in names) for p in ("GFX_", "PAL_"))
+            counts = ("…", "…", "…") if names is None else tuple(
+                sum(n.startswith(p) for n in names) for p in ("GFX_", "PAL_", "LAMPU:"))
             self.tree.insert("", "end", iid=name, text=name, values=counts)
         if selected and self.tree.exists(selected[0]):
             self.tree.selection_set(selected[0])
@@ -690,7 +729,7 @@ class App(tk.Tk):
             read = lambda off, size: data[off:off + size]
             entries = scan_wad(read, len(data))
             items = graphics(entries, read)
-            self.wad = {"file": f, "items": items, "pairs": find_pairs(entries, items, read)}
+            self.wad = {"file": f, "items": items, "lights": lights(entries, read), "pairs": find_pairs(entries, items, read)}
         except Exception as exc:
             messagebox.showerror("Gagal membuka WAD", str(exc))
             return
@@ -699,14 +738,78 @@ class App(tk.Tk):
         head.pack(fill="x", pady=(0, 6))
         ttk.Label(head, text=f"{f['name']}  ({len(f['copies'])} salinan)", font=("", 12, "bold")).pack(side="left")
         ttk.Button(head, text="Ekspor WAD", command=self.export_wad).pack(side="right")
-        if not items:
-            ttk.Label(self.list, text="Tidak ada GFX atau PAL di WAD ini.").pack(anchor="w")
+        if not items and not self.wad["lights"]:
+            ttk.Label(self.list, text="Tidak ada GFX, PAL, atau lampu di WAD ini.").pack(anchor="w")
+        if self.wad["lights"]:
+            ttk.Label(self.list, text="Warna lampu", font=("", 11, "bold")).pack(anchor="w", pady=(10, 4))
+            self.same = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.list, text="Ganti juga lampu lain yang warnanya sama",
+                            variable=self.same).pack(anchor="w")
+            self.swatches = []
+            self.preview = None
+            lamps = self.wad["lights"]
+            fire = [i for i in lamps if i["name"] == "PSdirLite"][-1:] + [i for i in lamps if i["name"] == "PSdirLite1"]
+            self.fire = fire
+            if "R_SHELL" in f["name"].upper() and len(fire) == 2 and menu_preview((0, 0, 0)):
+                self.preview = ttk.Label(self.list)
+                self.preview.pack(anchor="w", pady=(0, 4))
+                ttk.Label(self.list, text=f"Perkiraan menu utama. Mengikuti lampu api "
+                          f"#{fire[0]['idx']:04d} dan #{fire[1]['idx']:04d} saja.").pack(anchor="w", pady=(0, 6))
+            for item in self.wad["lights"]:
+                self.light_row(item)
+        if items:
+            ttk.Label(self.list, text="GFX / PAL", font=("", 11, "bold")).pack(anchor="w", pady=(10, 4))
         for item in items:
             row = ttk.Frame(self.list)
             row.pack(fill="x", pady=1)
             view = ttk.Frame(row, padding=6)
             text = f"{item['name']}    {item['w']}×{item['h']}  {item['bpp']} bpp"
             ttk.Button(row, text=text, command=lambda i=item, v=view: self.toggle(i, v)).pack(fill="x")
+
+    def light_row(self, item):
+        row = ttk.Frame(self.list)
+        row.pack(fill="x", pady=2)
+        swatch = tk.Label(row, width=6, relief="solid", borderwidth=1)
+        swatch.pack(side="left")
+        ttk.Label(row, text=f"#{item['idx']:04d}  {item['name']}", width=28).pack(side="left", padx=8)
+        ttk.Button(row, text="Pilih warna", command=lambda: self.pick_color(item)).pack(side="left")
+        ttk.Button(row, text="Warna asli", command=lambda: self.reset_color(item)).pack(side="left", padx=4)
+        self.swatches.append((item, swatch))
+        self.paint()
+
+    def paint(self):
+        for item, swatch in self.swatches:
+            swatch.configure(bg="#%02x%02x%02x" % light_rgb(self.entry(item)))
+        if self.preview:
+            colors = [light_rgb(self.entry(i)) for i in self.fire]
+            mixed = tuple(sum(c) // len(colors) for c in zip(*colors))
+            photo = ImageTk.PhotoImage(menu_preview(mixed))
+            self.preview.configure(image=photo)
+            self.preview.image = photo
+
+    def pick_color(self, item):
+        current = light_rgb(self.entry(item))
+        rgb, _ = colorchooser.askcolor("#%02x%02x%02x" % current, title=f"Warna {item['name']}")
+        if not rgb:
+            return
+        rgb = tuple(int(v) for v in rgb)
+        if rgb == current:
+            return
+        targets = [item]
+        if self.same.get():
+            targets = [i for i in self.wad["lights"] if light_rgb(self.entry(i)) == current]
+        for target in targets:
+            self.project.write(self.wad["file"], target["off"], set_light_rgb(self.entry(target), rgb))
+        self.paint()
+        self.status.set(f"{len(targets)} lampu diganti. Klik 'Simpan hasil' kalau sudah selesai.")
+
+    def reset_color(self, item):
+        f = self.wad["file"]
+        original = self.project.original(f, item["off"], item["size"])
+        if original != self.entry(item):
+            self.project.write(f, item["off"], original)
+            self.paint()
+            self.status.set(f"{item['name']} kembali ke warna asli. Klik 'Simpan hasil' untuk menyimpan.")
 
     def toggle(self, item, view):
         if view.winfo_ismapped():
@@ -871,6 +974,7 @@ class App(tk.Tk):
     def revert(self):
         if self.project.patches and not self.busy and messagebox.askyesno("Batalkan", "Buang semua perubahan?"):
             self.project.patches = {}
+            self.project.dirty = False
             if self.wad:
                 self.open_wad(self.wad["file"])
 
