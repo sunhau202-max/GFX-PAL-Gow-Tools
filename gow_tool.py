@@ -12,7 +12,7 @@ from PIL import Image, ImageChops, ImageTk
 
 SEC = 2048
 
-# Saat jadi exe (--onedir), folder data ada di _internal/data
+# Saat jadi exe (--onedir), folder data ada di datatools/data
 DATA_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "data")
 CFG = {
     "nama_toc_di_iso": "GODOFWAR.TOC",
